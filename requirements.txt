@@ -3,3 +3,4 @@ requests
 websocket-client
 python-dotenv
 psycopg[binary,pool]>=3.2
+prometheus-client
