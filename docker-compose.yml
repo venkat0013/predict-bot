@@ -4,5 +4,6 @@ services:
     image: predict-bot:2.0
     env_file: .env
     ports:
-      - "127.0.0.1:5000:5000"   # this computer only; use "5000:5000" to open it to your network
+      - "${APP_BIND:-127.0.0.1:5000}:5000"   # set APP_BIND in .env to change who can reach it
     restart: unless-stopped
+    stop_grace_period: 40s   # time the app gets to save its data to Neon when stopping

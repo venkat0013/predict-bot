@@ -1,4 +1,4 @@
-name: Deploy to Azure Container Apps
+name: Deploy to my server
 
 on:
   push:
@@ -6,7 +6,6 @@ on:
   workflow_dispatch:   # also lets you run it by hand from the Actions tab
 
 permissions:
-  id-token: write      # lets GitHub log in to Azure without a stored password
   contents: read
 
 concurrency:
@@ -14,10 +13,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RG: ${{ vars.AZURE_RESOURCE_GROUP }}
-  ACR: ${{ vars.ACR_NAME }}
-  APP: ${{ vars.CONTAINER_APP_NAME || 'predict-bot' }}
-  IMAGE: predict-bot
+  APP_DIR: predict-bot   # folder in the server user's home directory
 
 jobs:
   deploy:
@@ -26,43 +22,44 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Log in to Azure
-        uses: azure/login@v2
-        with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-
-      - name: Build and push the image
+      - name: Set up SSH
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_KEY: ${{ secrets.SSH_KEY }}
         run: |
-          az acr login --name "$ACR"
-          docker build -t "$ACR.azurecr.io/$IMAGE:${{ github.sha }}" -t "$ACR.azurecr.io/$IMAGE:latest" .
-          docker push "$ACR.azurecr.io/$IMAGE" --all-tags
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -p "${SSH_PORT:-22}" -H "$SSH_HOST" >> ~/.ssh/known_hosts
+          printf 'Host server\n  HostName %s\n  Port %s\n  User %s\n  IdentityFile ~/.ssh/deploy_key\n  IdentitiesOnly yes\n  ServerAliveInterval 30\n' \
+            "$SSH_HOST" "${SSH_PORT:-22}" "$SSH_USER" > ~/.ssh/config
 
-      # The bot keeps its data in memory and saves it to Neon in batches. A normal rolling update would start
-      # the new copy from older saved data while the old copy still holds newer data. So the old copy is
-      # stopped first, which makes it save everything to Neon before the new one starts.
-      - name: Stop the running copy so it saves to Neon
+      # Replaces the code on the server. The .env file there (your passwords) is never touched.
+      - name: Copy the code to the server
         run: |
-          for rev in $(az containerapp revision list -n "$APP" -g "$RG" --query "[?properties.active].name" -o tsv); do
-            az containerapp revision deactivate -n "$APP" -g "$RG" --revision "$rev"
-          done
-          sleep 45   # the app gets 30 seconds after the stop signal to save its changes
+          ssh server "mkdir -p ~/$APP_DIR && find ~/$APP_DIR -mindepth 1 -maxdepth 1 ! -name .env -exec rm -rf {} +"
+          tar czf - --exclude=.git --exclude=.github --exclude=.env --exclude='*.md' . | ssh server "tar xzf - -C ~/$APP_DIR"
 
-      - name: Deploy the new image
+      # Docker stops the old container (it gets 40 seconds to save its data to Neon) before the new one starts,
+      # so two copies never run at the same time.
+      - name: Build and restart
         run: |
-          az containerapp update -n "$APP" -g "$RG" \
-            --image "$ACR.azurecr.io/$IMAGE:${{ github.sha }}" \
-            --min-replicas 1 --max-replicas 1
-
-      - name: Check that the app answers
-        run: |
-          FQDN=$(az containerapp show -n "$APP" -g "$RG" --query properties.configuration.ingress.fqdn -o tsv)
+          ssh server "APP_DIR='$APP_DIR' bash -s" <<'EOF'
+          set -e
+          cd ~/"$APP_DIR"
+          [ -f .env ] || { echo "Create ~/$APP_DIR/.env on the server first (see DEPLOY.md)"; exit 1; }
+          docker compose up -d --build --remove-orphans
+          docker image prune -f
           for i in $(seq 1 30); do
-            code=$(curl -s -o /dev/null -w "%{http_code}" "https://$FQDN/login" || true)
-            echo "attempt $i: HTTP $code"
-            [ "$code" = "200" ] && echo "Deployed: https://$FQDN" && exit 0
-            sleep 10
+            if docker compose exec -T bot python -c "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:5000/login', timeout=3).status == 200 else 1)" 2>/dev/null; then
+              echo "The app is up"
+              exit 0
+            fi
+            sleep 2
           done
-          echo "The app did not answer. Check the logs: az containerapp logs show -n $APP -g $RG"
+          docker compose logs --tail 40 bot
+          echo "The app did not answer"
           exit 1
+          EOF
