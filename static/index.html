@@ -1,0 +1,159 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Predict paper trader</title>
+<style>
+:root{--bg:#14121b;--panel:#1e1b28;--line:#332e42;--text:#eeecf5;--dim:#9d97b0;--accent:#7c5cff;--yes:#1fb97a;--no:#e5546c}
+body{margin:0;background:var(--bg);color:var(--text);font:15px system-ui,sans-serif}
+main{max-width:1000px;margin:auto;padding:16px}
+input,select,button{font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:9px}
+button{cursor:pointer;background:var(--panel)}.primary{background:var(--accent)}
+.panel{background:var(--panel);border-radius:12px;padding:14px;margin:12px 0}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:8px 0;border-bottom:1px solid var(--line)}
+.grow{flex:1;min-width:150px;cursor:pointer}.yes{color:var(--yes)}.no{color:var(--no)}small{color:var(--dim)}
+.sel{outline:2px solid var(--accent)}
+.form{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}
+label{display:grid;gap:4px;color:var(--dim)}
+.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;white-space:nowrap}
+td,th{padding:7px 9px;border-bottom:1px solid var(--line);text-align:left}
+img{width:56px;height:56px;border-radius:10px}
+</style>
+<main>
+<p><a href="/" style="color:var(--accent)">Trade</a> | <a href="/history" style="color:var(--accent)">History</a> | <span id="who"></span> <button onclick="logout()">Log out</button></p>
+<p id="mode" class="no"></p>
+<section id="home"><h1>Find a market</h1>
+  <div class="row"><input id="q" class="grow" placeholder="Paste a predict.fun link or the full market name">
+  <button class="primary" onclick="lookup()">Fetch market</button></div><div id="choices"></div><p><button id="resume" hidden onclick="restore()">Open the running bot’s market</button></p></section>
+<section id="page" hidden>
+  <button onclick="newSearch()">New search</button> <button onclick="refresh()">Refresh prices</button>
+  <div class="panel" id="head"></div><div class="panel" id="options"></div>
+  <div class="panel"><b>Order book</b><div id="book"><small>Select an outcome.</small></div></div>
+  <div class="panel"><b id="picked">Select an outcome to trade</b>
+    <div class="form">
+      <label>Order type<select id="type"><option value="LIMIT">LIMIT (exact price)</option><option>MARKET</option></select></label>
+      <label>Amount per trade (USDT)<input id="amount" type="number" value="10"></label>
+      <label>Entry price (¢)<input id="limit" type="number" step="0.1"></label>
+      <label>Stop loss (¢)<input id="sl" type="number" step="0.1"></label>
+      <label>Take profit (¢)<input id="tp" type="number" step="0.1"></label>
+      <label>Enter after (seconds, optional)<input id="delay" type="number" min="0" placeholder="e.g. 180"></label>
+      <label>Slippage (%)<input id="slippage" type="number" value="2" step="0.5"></label>
+    </div><p><button onclick="trade()">Place one trade</button> <button class="primary" onclick="startBot()">Start / update auto bot</button></p></div>
+</section>
+<div class="panel"><b>Current and recent trades</b> <a href="/history" style="color:var(--accent)">Full history</a>
+  <p><span id="bot"></span> <button onclick="stopBot()">Stop bot</button></p>
+  <p id="summary"></p><div class="scroll"><table id="log"></table></div></div></main>
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>`&#${c.charCodeAt(0)};`);
+const cents=p=>p==null?'–':+(p*100).toFixed(1)+'¢';
+const money=v=>(v||0).toFixed(2);
+const pnl=v=>`<span class="${v<0?'no':'yes'}">${money(v)}</span>`;
+let market,pick;
+async function call(url,body){
+  const r=await fetch(url,body&&{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  if(r.status==401){location='/login';throw Error('Please log in.')}
+  const d=await r.json(); if(!r.ok){alert(d.error);throw Error(d.error)} return d;
+}
+async function lookup(){
+  if(!$('q').value.trim())return;
+  $('choices').textContent='Fetching…';
+  const d=await call('/api/lookup',{query:$('q').value}).catch(e=>{$('choices').textContent=e.message});
+  if(!d)return;
+  if(d.market)return show(d.market);
+  $('choices').innerHTML=d.choices.length?'<p>Pick the market you meant:</p>':'No market found.';
+  d.choices.forEach(c=>{const b=document.createElement('button');b.textContent=c.title;
+    b.onclick=async()=>show((await call('/api/market/'+encodeURIComponent(c.slug))).market);
+    $('choices').append(b,' ')});
+}
+function show(m){
+  if(market&&market.slug!==m.slug&&(!m.series||market.series!==m.series))pick=null;
+  market=m;$('home').hidden=true;$('page').hidden=false;
+  const s=m.stats||{},usd=v=>v==null?'–':'$'+Math.round(v).toLocaleString();
+  $('head').innerHTML=`<div class="row">${m.image?`<img src="${esc(m.image)}" alt="">`:''}<h2 class="grow">${esc(m.title)}</h2></div>
+   <small>Volume ${usd(s.volumeTotalUsd)}, 24h ${usd(s.volume24hUsd)}, liquidity ${usd(s.totalLiquidityUsd)}. Fetched ${esc(m.fetched)}</small> <b id="timer"></b>
+   <details><summary>Rules</summary>${esc(m.description)}</details>`;
+  $('options').innerHTML=m.markets.map((x,i)=>`<div class="row"><div class="grow">${esc(x.title)}<br><small>${esc(x.status)}</small></div>
+   <b>${x.chance==null?'–':Math.round(x.chance*100)+'%'}</b>
+   ${x.outcomes.map((o,j)=>`<button id="b${i}-${j}" class="${j?'no':'yes'}" onclick="choose(${i},${j})">Buy ${esc(o.name)} ${cents(o.buy)}</button>`).join('')}</div>`).join('');
+  if(pick)choose(...pick);
+}
+async function refresh(){show((await call('/api/market/'+encodeURIComponent(market.slug))).market)}
+function choose(i,j){
+  document.querySelectorAll('.sel').forEach(e=>e.classList.remove('sel'));
+  pick=[i,j];$(`b${i}-${j}`).classList.add('sel');
+  $('picked').textContent=`Trading: ${market.markets[i].title}, ${market.markets[i].outcomes[j].name}`;
+  loadBook();
+}
+async function loadBook(){
+  if(!pick)return;
+  const x=market.markets[pick[0]],o=x.outcomes[pick[1]];
+  const p=pick,up=await call(`/api/book/${x.id}/1/${x.precision}`);
+  if(p!==pick)return;  // user moved on
+  const flip=l=>l.map(([p,q])=>[+(1-p).toFixed(x.precision),q]);
+  const down={asks:flip(up.bids),bids:flip(up.asks)};
+  x.outcomes.forEach((v,j)=>{const a=(v.indexSet==1?up:down).asks[0];
+    $(`b${pick[0]}-${j}`).textContent=`Buy ${v.name} ${cents(a&&a[0])}`});
+  const b=o.indexSet==1?up:down;
+  const rows=(l,c)=>l.map(([p,q])=>`<tr class="${c}"><td>${cents(p)}</td><td>${money(q)}</td></tr>`).join('');
+  $('book').innerHTML=`<table><tr><th>Price</th><th>Shares</th></tr>${rows(b.asks.slice(0,5).reverse(),'no')}${rows(b.bids.slice(0,5),'yes')}</table>`;
+}
+function inputs(){
+  const b={indexSet:market.markets[pick[0]].outcomes[pick[1]].indexSet,series:market.series};
+  for(const k of ['type','amount','limit','sl','tp','slippage','delay'])b[k]=$(k).value;
+  return b;
+}
+async function trade(){
+  if(!pick)return alert('Select an outcome first.');
+  await call('/api/trade',{...inputs(),marketId:market.markets[pick[0]].id,event:market.title,ends:market.endsAt}).finally(portfolio);
+}
+async function startBot(){
+  if(!pick)return alert('Select Up or Down first.');
+  await call('/api/bot/start',inputs());portfolio();
+}
+async function logout(){await call('/api/logout',{});location='/login'}
+async function stopBot(){await call('/api/bot/stop',{});portfolio()}
+let rolling=false;
+async function roll(){
+  if(!market||!market.endsAt)return;
+  const left=Math.max(0,Math.floor((Date.parse(market.endsAt)-Date.now())/1000));
+  $('timer').textContent=`Ends in ${Math.floor(left/60)}:${String(left%60).padStart(2,'0')}`;
+  if(!left&&market.series&&!rolling){rolling=true;const current=market;
+    try{const d=await(await fetch('/api/series/'+encodeURIComponent(market.series))).json();if(d.market&&market===current)show(d.market)}
+    finally{rolling=false}}
+}
+async function closeTrade(id){await call('/api/close/'+id,{}).finally(portfolio)}
+async function portfolio(){
+  const d=await call('/api/portfolio'),s=d.summary;
+  $('who').textContent=d.user;
+  $('mode').textContent=d.live?'':'TESTNET data: prices will not match predict.fun. Set PREDICT_API_KEY and restart.';
+  $('resume').hidden=!d.bot.running;
+  const c=d.bot.config;
+  $('bot').textContent=`Bot: ${d.bot.message||'not started'}`+(d.bot.running&&c?` | uses ${money(c.amount)} USDT per trade, ${c.type}${c.limit?' @ '+cents(c.limit):''}, SL ${cents(c.sl)||'-'}, TP ${cents(c.tp)||'-'}, delay ${c.delay||0}s`:'');
+  $('summary').innerHTML=`Cash ${money(d.cash)} USDT, locked ${money(s.locked)}. Profit ${pnl(s.profit)}, loss ${pnl(s.loss)}, realized ${pnl(s.realized)}, unrealized ${pnl(s.unrealized)}`;
+  const heads=['Trade','Time','Market','Side','Type','Invested','Entry','Shares (payout if won)','SL / TP','Exit','Fee','PnL','Status',''];
+  $('log').innerHTML='<tr>'+heads.map(h=>`<th>${h}</th>`).join('')+'</tr>'+d.trades.filter((t,i)=>['OPEN','PENDING'].includes(t.status)||i>=d.trades.length-5).map(t=>'<tr>'+[
+    t.id,esc(t.time.replace('T',' ')),esc(t.market+' / '+t.option),esc(t.outcome),
+    (t.auto?'AUTO ':'')+t.type+(t.limit?' @ '+cents(t.limit):'')+(t.delay?` after ${t.delay}s`:''),money(t.status=='PENDING'?t.amount:t.invested),cents(t.entry),money(t.shares),
+    cents(t.sl)+' / '+cents(t.tp),cents(t.exit),(t.fee||0).toFixed(3),pnl(t.pnl),
+    esc(t.status+(t.reason?' ('+t.reason+')':'')),
+    ['OPEN','PENDING'].includes(t.status)?`<button onclick="closeTrade(${t.id})">${t.status=='OPEN'?'Sell':'Cancel'}</button>`:''
+  ].map(v=>`<td>${v}</td>`).join('')+'</tr>').join('');
+}
+$('q').onkeydown=e=>{if(e.key=='Enter')lookup()};
+function newSearch(){  // the bot keeps running on the server
+  market=pick=null;
+  $('page').hidden=true;$('home').hidden=false;
+  $('q').value='';$('choices').textContent='';
+  $('picked').textContent='Select an outcome to trade';
+  $('book').innerHTML='<small>Select an outcome.</small>';
+}
+async function restore(){  // open the running bot's market, only when asked
+  const b=(await call('/api/portfolio')).bot;
+  if(!b.running)return;
+  const m=(await call('/api/series/'+encodeURIComponent(b.series))).market,c=b.config;
+  $('type').value=c.type;$('amount').value=c.amount;$('slippage').value=+(c.slippage*100).toFixed(2);
+  for(const k of ['limit','sl','tp'])$(k).value=c[k]?+(c[k]*100).toFixed(2):'';
+  $('delay').value=c.delay||'';
+  pick=[0,m.markets[0].outcomes.findIndex(o=>o.indexSet==b.indexSet)];
+  show(m);
+}
+portfolio();setInterval(()=>{portfolio();if(!rolling)loadBook();roll()},1000);
+</script>
