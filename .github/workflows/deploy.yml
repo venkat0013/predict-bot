@@ -1,0 +1,68 @@
+name: Deploy to Azure Container Apps
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:   # also lets you run it by hand from the Actions tab
+
+permissions:
+  id-token: write      # lets GitHub log in to Azure without a stored password
+  contents: read
+
+concurrency:
+  group: deploy        # never run two deployments at once
+  cancel-in-progress: false
+
+env:
+  RG: ${{ vars.AZURE_RESOURCE_GROUP }}
+  ACR: ${{ vars.ACR_NAME }}
+  APP: ${{ vars.CONTAINER_APP_NAME || 'predict-bot' }}
+  IMAGE: predict-bot
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to Azure
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Build and push the image
+        run: |
+          az acr login --name "$ACR"
+          docker build -t "$ACR.azurecr.io/$IMAGE:${{ github.sha }}" -t "$ACR.azurecr.io/$IMAGE:latest" .
+          docker push "$ACR.azurecr.io/$IMAGE" --all-tags
+
+      # The bot keeps its data in memory and saves it to Neon in batches. A normal rolling update would start
+      # the new copy from older saved data while the old copy still holds newer data. So the old copy is
+      # stopped first, which makes it save everything to Neon before the new one starts.
+      - name: Stop the running copy so it saves to Neon
+        run: |
+          for rev in $(az containerapp revision list -n "$APP" -g "$RG" --query "[?properties.active].name" -o tsv); do
+            az containerapp revision deactivate -n "$APP" -g "$RG" --revision "$rev"
+          done
+          sleep 45   # the app gets 30 seconds after the stop signal to save its changes
+
+      - name: Deploy the new image
+        run: |
+          az containerapp update -n "$APP" -g "$RG" \
+            --image "$ACR.azurecr.io/$IMAGE:${{ github.sha }}" \
+            --min-replicas 1 --max-replicas 1
+
+      - name: Check that the app answers
+        run: |
+          FQDN=$(az containerapp show -n "$APP" -g "$RG" --query properties.configuration.ingress.fqdn -o tsv)
+          for i in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w "%{http_code}" "https://$FQDN/login" || true)
+            echo "attempt $i: HTTP $code"
+            [ "$code" = "200" ] && echo "Deployed: https://$FQDN" && exit 0
+            sleep 10
+          done
+          echo "The app did not answer. Check the logs: az containerapp logs show -n $APP -g $RG"
+          exit 1
