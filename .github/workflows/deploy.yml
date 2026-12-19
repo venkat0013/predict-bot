@@ -50,6 +50,9 @@ jobs:
           set -e
           cd ~/"$APP_DIR"
           [ -f .env ] || { echo "Create ~/$APP_DIR/.env on the server first (see DEPLOY.md)"; exit 1; }
+          mkdir -p ca
+          CA="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}"
+          if [ -r "$CA" ]; then cp "$CA" ca/host-ca-bundle.crt; else echo "No certificate bundle at $CA, using the image's own"; fi
           docker compose up -d --build --remove-orphans
           docker image prune -f
           for i in $(seq 1 30); do
