@@ -28,17 +28,32 @@ jobs:
           SSH_PORT: ${{ secrets.SSH_PORT }}
           SSH_USER: ${{ secrets.SSH_USER }}
           SSH_KEY: ${{ secrets.SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}   # optional but safest: the server's host keys, see DEPLOY.md
         run: |
           for v in SSH_HOST SSH_USER SSH_KEY; do
             [ -n "${!v}" ] || { echo "::error::The secret $v is empty or missing (repo Settings > Secrets and variables > Actions)"; exit 1; }
           done
+          PORT="${SSH_PORT:-22}"
           install -m 700 -d ~/.ssh
           printf '%s\n' "$SSH_KEY" | tr -d '\r' > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
-          ssh-keyscan -T 10 -p "${SSH_PORT:-22}" -H "$SSH_HOST" >> ~/.ssh/known_hosts || true
-          [ -s ~/.ssh/known_hosts ] || { echo "::error::GitHub cannot reach the server on port ${SSH_PORT:-22}. Check SSH_HOST and SSH_PORT, and that the server's firewall allows SSH from the internet."; exit 1; }
-          printf 'Host server\n  HostName %s\n  Port %s\n  User %s\n  IdentityFile ~/.ssh/deploy_key\n  IdentitiesOnly yes\n  ServerAliveInterval 30\n' \
-            "$SSH_HOST" "${SSH_PORT:-22}" "$SSH_USER" > ~/.ssh/config
+          : > ~/.ssh/known_hosts
+          if [ -n "$SSH_KNOWN_HOSTS" ]; then
+            printf '%s\n' "$SSH_KNOWN_HOSTS" | tr -d '\r' > ~/.ssh/known_hosts
+            echo "Using the host keys from the SSH_KNOWN_HOSTS secret"
+          else
+            for i in 1 2 3; do
+              ssh-keyscan -T 10 -p "$PORT" "$SSH_HOST" > /tmp/scanned 2> /tmp/scan.err && [ -s /tmp/scanned ] && break
+              sleep 3
+            done
+            [ -s /tmp/scanned ] || { cat /tmp/scan.err; echo "::error::Could not read the server's host key on port $PORT. Check SSH_HOST and SSH_PORT, and that the server's firewall allows SSH from the internet."; exit 1; }
+            echo "Host keys found (compare with: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub on the server):"
+            ssh-keygen -lf /tmp/scanned
+            cat /tmp/scanned >> ~/.ssh/known_hosts
+          fi
+          printf 'Host server\n  HostName %s\n  Port %s\n  User %s\n  IdentityFile ~/.ssh/deploy_key\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n  UserKnownHostsFile ~/.ssh/known_hosts\n  ServerAliveInterval 30\n' \
+            "$SSH_HOST" "$PORT" "$SSH_USER" > ~/.ssh/config
+          ssh -o BatchMode=yes server true || { echo "::error::Cannot log in to the server. If it says host key verification failed, the key above is not the one the server presents; if it says permission denied, SSH_USER or SSH_KEY is wrong."; exit 1; }
 
       # Replaces the code on the server. The .env file there (your passwords) is never touched.
       - name: Copy the code to the server
