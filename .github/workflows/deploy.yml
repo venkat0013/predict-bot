@@ -29,10 +29,14 @@ jobs:
           SSH_USER: ${{ secrets.SSH_USER }}
           SSH_KEY: ${{ secrets.SSH_KEY }}
         run: |
+          for v in SSH_HOST SSH_USER SSH_KEY; do
+            [ -n "${!v}" ] || { echo "::error::The secret $v is empty or missing (repo Settings > Secrets and variables > Actions)"; exit 1; }
+          done
           install -m 700 -d ~/.ssh
-          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          printf '%s\n' "$SSH_KEY" | tr -d '\r' > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
-          ssh-keyscan -p "${SSH_PORT:-22}" -H "$SSH_HOST" >> ~/.ssh/known_hosts
+          ssh-keyscan -T 10 -p "${SSH_PORT:-22}" -H "$SSH_HOST" >> ~/.ssh/known_hosts || true
+          [ -s ~/.ssh/known_hosts ] || { echo "::error::GitHub cannot reach the server on port ${SSH_PORT:-22}. Check SSH_HOST and SSH_PORT, and that the server's firewall allows SSH from the internet."; exit 1; }
           printf 'Host server\n  HostName %s\n  Port %s\n  User %s\n  IdentityFile ~/.ssh/deploy_key\n  IdentitiesOnly yes\n  ServerAliveInterval 30\n' \
             "$SSH_HOST" "${SSH_PORT:-22}" "$SSH_USER" > ~/.ssh/config
 
