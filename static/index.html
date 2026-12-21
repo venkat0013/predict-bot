@@ -17,7 +17,7 @@ td,th{padding:7px 9px;border-bottom:1px solid var(--line);text-align:left}
 img{width:56px;height:56px;border-radius:10px}
 </style>
 <main>
-<p><a href="/" style="color:var(--accent)">Trade</a> | <a href="/history" style="color:var(--accent)">History</a> | <span id="who"></span> <button onclick="logout()">Log out</button></p>
+<p><a href="/" style="color:var(--accent)">Trade</a> | <a href="/history" style="color:var(--accent)">History</a> | <a href="/account" style="color:var(--accent)">Account</a> | <a id="adminlink" href="/admin" style="color:var(--accent)" hidden>Admin</a> <span id="who"></span> <button onclick="logout()">Log out</button></p>
 <p id="mode" class="no"></p>
 <section id="home"><h1>Find a market</h1>
   <div class="row"><input id="q" class="grow" placeholder="Paste a predict.fun link or the full market name">
@@ -122,7 +122,7 @@ async function roll(){
 async function closeTrade(id){await call('/api/close/'+id,{}).finally(portfolio)}
 async function portfolio(){
   const d=await call('/api/portfolio'),s=d.summary;
-  $('who').textContent=d.user;
+  $('who').textContent=d.user+(d.role=='trader'?'':' ('+d.role+')');$('adminlink').hidden=!d.panel;
   $('mode').textContent=d.live?'':'TESTNET data: prices will not match predict.fun. Set PREDICT_API_KEY and restart.';
   $('resume').hidden=!d.bot.running;
   const c=d.bot.config;

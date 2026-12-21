@@ -1,0 +1,39 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Admin console</title>
+<link rel="stylesheet" href="/static/console.css">
+<main>
+<p class="nav"><a href="/">Trade</a><a href="/history">History</a><a href="/account">Account</a><span class="push dim" id="who"></span></p>
+<h1>Admin console</h1>
+<p id="notice" role="status"></p>
+<div id="secret" class="panel secret" hidden></div>
+<div class="tabs" role="tablist">
+  <button role="tab" id="t-users" aria-selected="true">Users</button>
+  <button role="tab" id="t-sessions" aria-selected="false">Sessions</button>
+  <button role="tab" id="t-audit" aria-selected="false">Audit log</button>
+  <button role="tab" id="t-roles" aria-selected="false">Roles</button>
+</div>
+<section id="p-users">
+  <div class="panel" id="add" hidden>
+    <h2>Add a user</h2>
+    <div class="form">
+      <label>Username<input id="new-name" autocomplete="off" autocapitalize="none"></label>
+      <label>Role<select id="new-role"></select></label>
+      <button id="new-go" class="primary">Create user</button>
+    </div>
+    <p><small>They get a one-time temporary password and must choose their own at first login.</small></p>
+  </div>
+  <div class="panel scroll"><table>
+    <thead><tr><th>User</th><th>Role</th><th>Status</th><th>Sessions</th><th></th></tr></thead>
+    <tbody id="users"></tbody>
+  </table></div>
+</section>
+<section id="p-sessions" hidden><div class="panel scroll"><table>
+  <thead><tr><th>User</th><th>Address</th><th>Device</th><th>Signed in</th><th>Last active</th><th></th></tr></thead>
+  <tbody id="sessions"></tbody></table></div></section>
+<section id="p-audit" hidden><div class="panel scroll"><table>
+  <thead><tr><th>Time (UTC)</th><th>By</th><th>Event</th><th>Target</th><th>Address</th><th>Detail</th></tr></thead>
+  <tbody id="audit"></tbody></table></div></section>
+<section id="p-roles" hidden><div class="panel scroll"><table id="matrix"></table>
+  <p><small>You can manage users whose role is below yours, never your own account. Trading data is private to each user for every role.</small></p></div></section>
+</main>
+<script src="/static/admin.js"></script>

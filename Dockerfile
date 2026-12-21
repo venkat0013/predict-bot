@@ -9,7 +9,7 @@ ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY bot.py feed.py store.py ./
+COPY bot.py feed.py store.py auth.py rbac.py admin.py ./
 COPY static ./static
 RUN useradd -u 10001 -m bot
 USER 10001

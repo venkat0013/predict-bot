@@ -8,10 +8,11 @@ h1{margin:0 0 12px;font-size:22px}
 .panel{background:var(--panel);border-radius:12px;padding:18px}
 label{display:grid;gap:4px;color:var(--dim);margin-bottom:12px}
 input,button{font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px}
-button{cursor:pointer}.primary{background:var(--accent);width:100%}
+button{cursor:pointer}.primary{background:var(--accent);width:100%}.secondary{width:100%;background:none}
 .link{background:none;border:0;color:var(--accent);padding:0;text-decoration:underline}
 #error{color:var(--no);min-height:1.3em;margin:0 0 8px}
 small{color:var(--dim)}
+[hidden]{display:none!important}
 input:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 </style>
 <main>
@@ -19,31 +20,34 @@ input:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline
 <div class="panel">
   <label>Username<input id="user" autocomplete="username" autocapitalize="none" autofocus></label>
   <label>Password<input id="pass" type="password" autocomplete="current-password"></label>
-  <p id="hint" hidden><small>Username: 3 to 32 letters, numbers, dots, dashes or underscores. Password: at least 8 characters.</small></p>
+  <label id="again-wrap" hidden>Repeat password<input id="again" type="password" autocomplete="new-password"></label>
+  <p id="hint" hidden><small>Username: 3 to 32 letters, numbers, dots, dashes or underscores. Password: at least 10 characters, not your username, not a common password.</small></p>
   <p id="error" role="alert"></p>
   <button id="go" class="primary" onclick="submit()">Log in</button>
-  <p id="switch"><small>New here? <button class="link" onclick="toggle()">Create an account</button></small></p>
+  <p id="switch"></p>
 </div>
 </main>
 <script>
 const $=id=>document.getElementById(id);
-let signup=false;
+let signup=true;
 function toggle(){
   signup=!signup;
   $('title').textContent=$('go').textContent=signup?'Create account':'Log in';
   $('pass').autocomplete=signup?'new-password':'current-password';
-  $('hint').hidden=!signup;
+  $('hint').hidden=$('again-wrap').hidden=!signup;
   $('error').textContent='';
   $('switch').innerHTML=signup
-    ?'<small>Already have an account? <button class="link" onclick="toggle()">Log in</button></small>'
-    :'<small>New here? <button class="link" onclick="toggle()">Create an account</button></small>';
+    ?'<small>Already have an account?</small><br><button class="secondary" onclick="toggle()">Back to log in</button>'
+    :'<small>New here?</small><br><button class="secondary" onclick="toggle()">Create an account</button>';
 }
 async function submit(){
   $('error').textContent='';
+  if(signup&&$('pass').value!==$('again').value){$('error').textContent='The two passwords differ.';return}
   const r=await fetch(signup?'/api/signup':'/api/login',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({username:$('user').value,password:$('pass').value})});
   const d=await r.json().catch(()=>({error:'Server error. Try again.'}));
-  if(r.ok)location='/';else $('error').textContent=d.error;
+  if(r.ok)location=d.mustChange?'/account':'/';else $('error').textContent=d.error;
 }
+toggle();
 document.addEventListener('keydown',e=>{if(e.key=='Enter'&&e.target.tagName=='INPUT')submit()});
 </script>

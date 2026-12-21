@@ -9,7 +9,7 @@ a{color:var(--accent)}input,select,button{font:inherit;color:var(--text);backgro
 td,th{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left}th input{width:85px}
 .yes{color:var(--yes)}.no{color:var(--no)}
 </style>
-<p><a href="/">Trade</a> | <a href="/history">History</a> | <span id="who"></span> <button onclick="logout()">Log out</button></p>
+<p><a href="/">Trade</a> | <a href="/history">History</a> | <a href="/account">Account</a> | <a id="adminlink" href="/admin" hidden>Admin</a> <span id="who"></span> <button onclick="logout()">Log out</button></p>
 <h1>Trade history</h1>
 <div class="panel">
   <select id="result"><option value="">All results</option><option value="profit">Profit only</option><option value="loss">Loss only</option></select>
@@ -54,7 +54,7 @@ function clearFilters(){document.querySelectorAll('input,select').forEach(e=>e.v
 async function load(){
   const r=await fetch('/api/history');
   if(r.status==401){location='/login';return}
-  data=await r.json();$('who').textContent=data.user;render();
+  data=await r.json();$('who').textContent=data.user+(data.role=='trader'?'':' ('+data.role+')');$('adminlink').hidden=!data.panel;render();
 }
 async function logout(){await fetch('/api/logout',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});location='/login'}
 document.addEventListener('input',render);

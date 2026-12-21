@@ -5,8 +5,10 @@ from urllib.parse import quote, urlparse
 import requests
 from dotenv import load_dotenv
 from flask import Flask, Response, g, jsonify, redirect, request, session
+from werkzeug.exceptions import HTTPException
+from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
-import store
+import admin, auth, rbac, store
 from feed import Feed
 
 load_dotenv()  # reads .env when running locally
@@ -15,17 +17,27 @@ BASE = "https://api.predict.fun" if API_KEY else "https://api-testnet.predict.fu
 START_BALANCE = float(os.getenv("START_BALANCE", "1000"))  # paper money for every new account
 FLUSH_SECONDS = float(os.getenv("DB_FLUSH_SECONDS", "900"))  # how often changes are saved to Neon
 ALLOW_SIGNUP = os.getenv("ALLOW_SIGNUP", "1") != "0"
+DEFAULT_ROLE = os.getenv("DEFAULT_ROLE", "trader").strip().lower()  # role of accounts made with "Create account"
+OWNER_USERNAME = os.getenv("OWNER_USERNAME", "").strip().strip("\"'").lower()  # only used while no owner exists
+OWNER_PASSWORD = os.getenv("OWNER_PASSWORD", "").strip().strip("\"'")
+IDLE_SECONDS = float(os.getenv("SESSION_IDLE_MINUTES", "480")) * 60  # signed out after this long without activity
+MAX_SECONDS = float(os.getenv("SESSION_MAX_DAYS", "14")) * 86400  # and always after this long
+SECURE = os.getenv("COOKIE_SECURE") == "1"
+TRUSTED_ORIGINS = {o.strip().rstrip("/") for o in os.getenv("TRUSTED_ORIGINS", "").split(",") if o.strip()}
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip().strip("\"'")
 SECRET = os.getenv("SESSION_SECRET", "").strip().strip("\"'")
 if not DATABASE_URL:
     sys.exit("DATABASE_URL is not set. Paste the Neon connection string into .env")
+if DEFAULT_ROLE not in rbac.SIGNUP_ROLES:
+    sys.exit(f"DEFAULT_ROLE must be one of: {', '.join(rbac.SIGNUP_ROLES)}")
 if len(SECRET) < 16:
     sys.exit('SESSION_SECRET is missing or too short. Create one with: python -c "import secrets; print(secrets.token_hex(32))"')
 
 app = Flask(__name__)
 app.secret_key = SECRET
-app.config.update(SESSION_COOKIE_SAMESITE="Lax", SESSION_COOKIE_SECURE=os.getenv("COOKIE_SECURE") == "1",
-                  PERMANENT_SESSION_LIFETIME=timedelta(days=30))
+app.config["MAX_CONTENT_LENGTH"] = 100_000  # no request here is ever bigger
+if os.getenv("TRUST_PROXY") == "1":  # behind a web server or proxy: believe its forwarded address, host and https
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 lock = threading.RLock()
 http = requests.Session()
 if API_KEY:
@@ -73,6 +85,7 @@ def flush():
     """Save every change since the last batch. Puts it back in the queue if Neon cannot be reached."""
     with lock:
         ids = set(dirty["users"]) | {uid for uid, _ in dirty["trades"]} | {e[0] for e in dirty["events"]}
+        ids &= set(users)  # an account an admin just deleted has nothing left to save
         snapshot = {}
         for uid in ids:
             u = users[uid]
@@ -104,9 +117,11 @@ def flusher():
     while True:
         time.sleep(2)
         with lock:
-            pending = bool(dirty["users"] or dirty["trades"] or dirty["events"])
+            pending = bool(dirty["users"] or dirty["trades"] or dirty["events"]) or auth.pending(sessions)
         if pending and time.time() - last >= FLUSH_SECONDS and time.time() >= retry_at:
-            if flush():
+            ok = flush()
+            auth.flush(sessions)
+            if ok:
                 last = time.time()
             else:
                 retry_at = time.time() + 60  # Neon unreachable (or over its monthly limit): try again soon
@@ -139,95 +154,172 @@ def get_book(market_id, index_set, precision):
         asks, bids = flip(bids), flip(asks)
     return {"asks": sorted(asks), "bids": sorted(bids, reverse=True)}
 
-# ---------- login ----------
-USERNAME = re.compile(r"^[a-z0-9_.-]{3,32}$")
+# ---------- login, sessions and roles ----------
 DUMMY_HASH = generate_password_hash("not a real password")  # keeps timing equal for unknown usernames
-attempts = {}
-
-def too_many(key, limit, window):
-    now_ = time.time()
-    recent = [x for x in attempts.get(key, []) if now_ - x < window]
-    if recent:
-        attempts[key] = recent
-    else:
-        attempts.pop(key, None)
-    return len(recent) >= limit
-
-def record(key):
-    attempts.setdefault(key, []).append(time.time())
+COOKIE = "__Host-sid" if SECURE else "sid"  # the __Host- prefix makes browsers refuse it unless it is Secure
+sessions = auth.Sessions(SECRET, IDLE_SECONDS, MAX_SECONDS, lock)
+sessions.load()
+auth.load_audit()
+STRICT_CSP = {"admin_page", "account_page"}  # these pages run no inline scripts
 
 def client_ip():
-    return request.headers.get("X-Forwarded-For", request.remote_addr or "").split(",")[0].strip()
+    return request.remote_addr or ""
 
-def sign_in(u):
-    session.clear()
-    session["uid"] = u["id"]
-    session.permanent = True
+def start_session(u):
+    """A fresh session and cookie. Any cookie that came with the request is retired, so one is never reused."""
+    sessions.drop(sessions.key(request.cookies.get(COOKIE, "")) if request.cookies.get(COOKIE) else None)
+    g.cookie = sessions.create(u["id"], client_ip(), request.headers.get("User-Agent", ""))
+
+def same_origin():
+    """Blocks cross-site form posts: a browser always says where a POST came from."""
+    origin = request.headers.get("Origin", "")
+    if not origin:
+        ref = urlparse(request.headers.get("Referer", ""))
+        origin = f"{ref.scheme}://{ref.netloc}" if ref.netloc else ""
+    return origin.rstrip("/") in TRUSTED_ORIGINS or (bool(origin) and urlparse(origin).netloc == request.host)
+
+def refuse(code):
+    wants_json = request.path.startswith("/api/") or request.path.endswith(".csv")
+    if code == 401:
+        return (jsonify(error="Please log in."), 401) if wants_json else redirect("/login")
+    return (jsonify(error="You do not have permission to do this."), 403) if wants_json else ("You do not have access to this page.", 403)
 
 @app.before_request
 def guard():
-    if request.endpoint in ("static", "login_page", "api_login", "api_signup"):
+    ep = request.endpoint
+    if request.method not in ("GET", "HEAD", "OPTIONS") and not same_origin():
+        return jsonify(error="Blocked: this request did not come from the app's own pages."), 403
+    if ep == "static":  # scripts and styles only; the pages themselves are served by their routes after the checks below
+        return None if request.path.endswith((".js", ".css")) else (jsonify(error="Not found."), 404)
+    if ep in rbac.PUBLIC:
         return
-    uid = session.get("uid")
-    if uid not in users:
-        session.clear()
-        if request.path.startswith("/api/") or request.path.endswith(".csv"):
-            return jsonify(error="Please log in."), 401
-        return redirect("/login")
-    g.u = users[uid]
+    s = sessions.get(request.cookies.get(COOKIE, ""))
+    u = users.get(s["uid"]) if s else None
+    if not u or u["disabled"]:
+        if s:
+            sessions.drop(s["key"])
+        g.clear_cookie = True
+        return refuse(401)
+    g.u, g.s = u, s
+    if u["must_change"] and ep not in rbac.SELF:
+        if request.path.startswith("/api/"):
+            return jsonify(error="Choose a new password first.", mustChange=True), 403
+        return redirect("/account")
+    if ep in rbac.SELF:
+        return
+    need = rbac.ROUTES.get(ep)  # an endpoint that is not in the table is refused for everybody
+    if not need or not rbac.can(u["role"], need):
+        auth.audit("permission_denied", u["name"], ep or request.path, need or "not in route table", client_ip(), persist=False)
+        return refuse(403)
+
+@app.after_request
+def protect(resp):
+    if g.get("cookie"):
+        resp.set_cookie(COOKIE, g.cookie, max_age=int(MAX_SECONDS), httponly=True, secure=SECURE, samesite="Lax", path="/")
+    elif g.get("clear_cookie"):
+        resp.delete_cookie(COOKIE, path="/", httponly=True, secure=SECURE, samesite="Lax")
+    h = resp.headers
+    scripts = "'self'" if request.endpoint in STRICT_CSP else "'self' 'unsafe-inline'"  # the older pages use inline scripts
+    h["Content-Security-Policy"] = (f"default-src 'self'; script-src {scripts}; style-src 'self' 'unsafe-inline'; "
+                                    "img-src 'self' https: data:; connect-src 'self'; object-src 'none'; "
+                                    "base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+    h["X-Content-Type-Options"] = "nosniff"
+    h["X-Frame-Options"] = "DENY"
+    h["Referrer-Policy"] = "no-referrer"
+    h["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    if SECURE:
+        h["Strict-Transport-Security"] = "max-age=31536000"
+    if request.endpoint != "static":
+        h["Cache-Control"] = "no-store"  # nothing personal stays in a shared browser cache
+    return resp
 
 @app.get("/login")
 def login_page():
-    if session.get("uid") in users:
+    if sessions.get(request.cookies.get(COOKIE, "")):
         return redirect("/")
     return app.send_static_file("login.html")
 
 @app.post("/api/login")
 def api_login():
-    d = request.get_json() or {}
-    name, password = str(d.get("username", "")).strip().lower(), str(d.get("password", ""))[:200]
+    d = request.get_json(silent=True) or {}
+    name, password = str(d.get("username", "")).strip().lower()[:64], str(d.get("password", ""))[:200]
     ip = client_ip()
-    if too_many(("ip", ip), 30, 300) or too_many(("user", name), 8, 300):
-        return jsonify(error="Too many attempts. Wait a few minutes and try again."), 429
+    if auth.too_many(("ip", ip), 20, 600) or auth.too_many(("user", name), 5, 900):
+        auth.audit("login_blocked", name, ip=ip, persist=False)
+        return jsonify(error="Too many attempts. Wait 15 minutes and try again."), 429
     u = by_name.get(name)
-    if check_password_hash(u["hash"] if u else DUMMY_HASH, password) and u:
-        sign_in(u)
-        return jsonify(ok=True)
-    record(("ip", ip))
-    record(("user", name))
-    return jsonify(error="Wrong username or password."), 401
+    if not (check_password_hash(u["hash"] if u else DUMMY_HASH, password) and u):
+        auth.record(("ip", ip))
+        auth.record(("user", name))
+        auth.audit("login_failed", name, ip=ip, persist=False)
+        return jsonify(error="Wrong username or password."), 401
+    if u["disabled"]:  # only said to someone who knows the password
+        return jsonify(error="This account is disabled. Ask an admin."), 403
+    auth.forget(("user", name))
+    start_session(u)
+    auth.audit("login", name, ip=ip)
+    return jsonify(ok=True, mustChange=u["must_change"])
 
 @app.post("/api/signup")
 def api_signup():
     if not ALLOW_SIGNUP:
         return jsonify(error="Creating accounts is turned off."), 403
-    d = request.get_json() or {}
+    d = request.get_json(silent=True) or {}
     name, password = str(d.get("username", "")).strip().lower(), str(d.get("password", ""))
-    if too_many(("signup", client_ip()), 10, 3600):
+    if auth.too_many(("signup", client_ip()), 10, 3600):
         return jsonify(error="Too many new accounts from this address. Try again later."), 429
-    record(("signup", client_ip()))
-    if not USERNAME.match(name):
-        raise ValueError("Username: 3 to 32 letters, numbers, dots, dashes or underscores.")
-    if not 8 <= len(password) <= 200:
-        raise ValueError("Password needs at least 8 characters.")
+    auth.record(("signup", client_ip()))
+    if not auth.USERNAME.match(name):
+        raise ValueError(auth.USERNAME_HELP)
+    auth.check_password(password, name)
     if name in by_name:
         raise ValueError("That username is taken.")
     pw_hash = generate_password_hash(password)
     try:
-        uid = store.create_user(name, pw_hash, START_BALANCE)  # saved to Neon right away
+        uid = store.create_user(name, pw_hash, START_BALANCE, DEFAULT_ROLE)  # saved to Neon right away
     except store.NameTaken:
         raise ValueError("That username is taken.")
     with lock:
-        u = users[uid] = {"id": uid, "name": name, "hash": pw_hash, "cash": START_BALANCE,
-                          "bot": {}, "trades": [], "events": []}
+        u = users[uid] = {"id": uid, "name": name, "hash": pw_hash, "role": DEFAULT_ROLE, "disabled": False,
+                          "must_change": False, "cash": START_BALANCE, "bot": {}, "trades": [], "events": []}
         by_name[name] = u
-    sign_in(u)
+    start_session(u)
+    auth.audit("signup", name, name, f"role {DEFAULT_ROLE}", client_ip())
     return jsonify(ok=True)
 
 @app.post("/api/logout")
 def api_logout():
-    session.clear()
+    sessions.drop(g.s["key"])
+    g.clear_cookie = True
+    auth.audit("logout", g.u["name"], ip=client_ip(), persist=False)
     return jsonify(ok=True)
+
+def bootstrap_owner():
+    """While nobody is an owner, OWNER_USERNAME becomes one (created with OWNER_PASSWORD if it does not exist yet)."""
+    if any(u["role"] == "owner" for u in users.values()):
+        return
+    if not OWNER_USERNAME:
+        print("WARNING: there is no owner. Set OWNER_USERNAME in .env (an existing username, or a new one with OWNER_PASSWORD).")
+        return
+    u = by_name.get(OWNER_USERNAME)
+    if u:
+        store.update_user(u["id"], role="owner")
+        u["role"] = "owner"
+    elif OWNER_PASSWORD:
+        auth.check_password(OWNER_PASSWORD, OWNER_USERNAME)
+        pw_hash = generate_password_hash(OWNER_PASSWORD)
+        uid = store.create_user(OWNER_USERNAME, pw_hash, START_BALANCE, "owner", must_change=True)
+        u = users[uid] = {"id": uid, "name": OWNER_USERNAME, "hash": pw_hash, "role": "owner", "disabled": False,
+                          "must_change": True, "cash": START_BALANCE, "bot": {}, "trades": [], "events": []}
+        by_name[OWNER_USERNAME] = u
+    else:
+        print(f"WARNING: OWNER_USERNAME '{OWNER_USERNAME}' does not exist. Create the account first or set OWNER_PASSWORD.")
+        return
+    auth.audit("owner_bootstrapped", "system", OWNER_USERNAME, "no owner existed", now=True)
+    print(f"Owner account: {OWNER_USERNAME}")
+
+bootstrap_owner()
+admin.register(app, users, by_name, lock, sessions, client_ip, start_session, START_BALANCE)
 
 # ---------- market lookup (shared by all users) ----------
 def load_category(slug):
@@ -564,7 +656,7 @@ def portfolio():
     with lock:
         trades = u["trades"]
         closed = [t["pnl"] for t in trades if t["status"] == "CLOSED"]
-        return jsonify(user=u["name"], cash=u["cash"], trades=trades, bot=u["bot"], live=bool(API_KEY), summary={
+        return jsonify(user=u["name"], role=u["role"], panel=rbac.can(u["role"], "panel.open"), cash=u["cash"], trades=trades, bot=u["bot"], live=bool(API_KEY), summary={
             "locked": sum(t["amount"] for t in trades if t["status"] == "PENDING"),
             "profit": sum(p for p in closed if p > 0), "loss": sum(p for p in closed if p < 0),
             "realized": sum(closed),
@@ -578,7 +670,7 @@ def history_page():
 def history():
     u = g.u
     with lock:
-        return jsonify(user=u["name"], trades=u["trades"], events=u["events"])
+        return jsonify(user=u["name"], role=u["role"], panel=rbac.can(u["role"], "panel.open"), trades=u["trades"], events=u["events"])
 
 @app.get("/export.csv")
 def export():
@@ -597,13 +689,17 @@ def index():
 
 @app.errorhandler(Exception)
 def on_error(e):
-    code = getattr(e, "code", 400)
+    if isinstance(e, HTTPException):
+        return jsonify(error=e.description), e.code
     if isinstance(e, requests.HTTPError):
         code = e.response.status_code
-        msg = f"Predict API error {code}: {e.response.text[:200]}"
-    else:
-        msg = str(e)
-    return jsonify(error=msg), code if isinstance(code, int) else 400
+        return jsonify(error=f"Predict API error {code}: {e.response.text[:200]}"), code
+    if isinstance(e, ValueError):  # our own plain-language messages
+        return jsonify(error=str(e)), 400
+    if isinstance(e, (KeyError, TypeError, AttributeError)):  # a request with missing or wrongly shaped fields
+        return jsonify(error="Invalid request."), 400
+    print("Error:", repr(e))  # details stay in the server log
+    return jsonify(error="Something went wrong. Try again."), 500
 
 if __name__ == "__main__":
     print(f"Data source: {BASE}\nAccounts loaded from Neon: {len(users)}")
@@ -617,3 +713,4 @@ if __name__ == "__main__":
         app.run(host=os.getenv("HOST", "127.0.0.1"), port=int(os.getenv("PORT", "5000")))
     finally:
         flush()
+        auth.flush(sessions)

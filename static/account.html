@@ -1,0 +1,28 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Account</title>
+<link rel="stylesheet" href="/static/console.css">
+<main>
+<p class="nav"><a href="/" id="home">Trade</a><a href="/history">History</a><a href="/admin" id="adminlink" hidden>Admin</a>
+  <span class="push dim" id="who"></span><button id="logout">Log out</button></p>
+<h1>Account</h1>
+<p id="notice" role="status"></p>
+<div class="panel">
+  <h2>Change password</h2>
+  <p id="must" class="dim" hidden>An admin set a temporary password for you. Choose your own to continue.</p>
+  <div class="form">
+    <label>Current password<input id="cur" type="password" autocomplete="current-password"></label>
+    <label>New password<input id="new" type="password" autocomplete="new-password"></label>
+    <label>New password again<input id="again" type="password" autocomplete="new-password"></label>
+    <button id="save" class="primary">Save password</button>
+  </div>
+  <p><small>10 or more characters, not your username, not a common password. A passphrase of a few words works well. Saving signs you out on all other devices.</small></p>
+</div>
+<div class="panel">
+  <h2>Where you are signed in</h2>
+  <div class="scroll"><table>
+    <thead><tr><th>Address</th><th>Device</th><th>Signed in</th><th>Last active</th><th></th></tr></thead>
+    <tbody id="sessions"></tbody></table></div>
+  <p><button id="others">Sign out all other devices</button></p>
+</div>
+</main>
+<script src="/static/account.js"></script>
