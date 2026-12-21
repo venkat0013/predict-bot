@@ -171,7 +171,10 @@ def start_session(u):
     g.cookie = sessions.create(u["id"], client_ip(), request.headers.get("User-Agent", ""))
 
 def same_origin():
-    """Blocks cross-site form posts: a browser always says where a POST came from."""
+    """Blocks cross-site posts. A browser itself says where a request came from, and a web page cannot fake it:
+    Sec-Fetch-Site first (works behind ports, proxies and other host names), then Origin/Referer against the host."""
+    if request.headers.get("Sec-Fetch-Site") == "same-origin":
+        return True
     origin = request.headers.get("Origin", "")
     if not origin:
         ref = urlparse(request.headers.get("Referer", ""))
@@ -188,7 +191,7 @@ def refuse(code):
 def guard():
     ep = request.endpoint
     if request.method not in ("GET", "HEAD", "OPTIONS") and not same_origin():
-        return jsonify(error="Blocked: this request did not come from the app's own pages."), 403
+        return jsonify(error="Blocked: this request did not come from the app's own pages. If you reach the app through a proxy or another address, set TRUSTED_ORIGINS (see DEPLOY.md)."), 403
     if ep == "static":  # scripts and styles only; the pages themselves are served by their routes after the checks below
         return None if request.path.endswith((".js", ".css")) else (jsonify(error="Not found."), 404)
     if ep in rbac.PUBLIC:
